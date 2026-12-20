@@ -15,17 +15,22 @@ import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 
 /**
- * Phone-to-phone multiplayer over Google Nearby Connections (P2P_CLUSTER: many-to-many).
- * Nearby picks the best transport itself: BLE for discovery, then Wi-Fi LAN / Wi-Fi Direct / hotspot /
- * Bluetooth for data. No server, no internet needed. Needs Google Play services on every phone.
- * All callbacks arrive on the main thread.
+ * Phone-to-phone Bluetooth / Wi-Fi Direct multiplayer over Google Nearby Connections (P2P_CLUSTER).
+ * No server or internet required. Automatically links nearby players and exchanges:
+ *  - Player profiles (callsign, neon color, 48-byte clothing color signature, <=7.6 KB photo avatar)
+ *  - Real-time poses (indoor PDR or outdoor GPS)
+ *  - Synchronized match start / rematch / leave control
+ *  - Verified hit claims & confirmations with explicit rejection reasons (never silent failure)
  *
- * Wire format (big-endian, tiny):
+ * Wire format (big-endian):
  *   POSE    [1][frame b][a d][b d][heading f][accuracy f][health b]
- *   CLAIM   [2][claimId i][estDistM f (NaN = unknown)][damage b]
- *   CONFIRM [3][claimId i][damage b (0 = rejected)][killed b]
+ *   CLAIM   [2][claimId i][estDistM f][damage b][hitKind b][sigScore f]
+ *   CONFIRM [3][claimId i][damage b][killed b][reason b]
+ *   PROFILE [4][colorIdx b][nameLen b][name utf8][sigLen b][sig bytes][photoLen s][photo bytes]
+ *   CTRL    [5][action b][countdownMs i]
  */
 class MatchNetwork(context: Context, private val listener: Listener) {
 
@@ -33,18 +38,21 @@ class MatchNetwork(context: Context, private val listener: Listener) {
         fun onStatus(msg: String)
         fun onPeerJoined(id: String, name: String)
         fun onPeerLeft(id: String)
+        fun onProfile(id: String, name: String, colorIndex: Int, signature: ByteArray?, photoBytes: ByteArray?)
+        fun onMatchControl(id: String, action: Int, countdownMs: Int)
         fun onPose(id: String, frame: Int, a: Double, b: Double, heading: Float, accuracyM: Float, health: Int)
-        fun onClaim(id: String, claimId: Int, estDistM: Float, damage: Int)
-        fun onConfirm(id: String, claimId: Int, damage: Int, killed: Boolean)
+        fun onClaim(id: String, claimId: Int, estDistM: Float, damage: Int, hitKind: Int, sigScore: Float)
+        fun onConfirm(id: String, claimId: Int, damage: Int, killed: Boolean, reason: Int)
     }
 
     private val client: ConnectionsClient = Nearby.getConnectionsClient(context)
-    private val localName = "P" + Integer.toHexString((Math.random() * 0xFFFFFF).toInt()).padStart(6, '0')
+    private val localEndpointName = "LW-" + Integer.toHexString((Math.random() * 0xFFFFFF).toInt()).uppercase().padStart(6, '0')
     private val names = HashMap<String, String>()
     private val connected = ArrayList<String>()
     private val pendingConnections = HashSet<String>()
     private var running = false
 
+    val isRunning: Boolean get() = running
     val peerCount: Int get() = connected.size
 
     fun start() {
@@ -52,17 +60,17 @@ class MatchNetwork(context: Context, private val listener: Listener) {
         running = true
         try {
             client.startAdvertising(
-                localName, SERVICE_ID, lifecycle,
+                localEndpointName, SERVICE_ID, lifecycle,
                 AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
-            ).addOnFailureListener { listener.onStatus("Advertising failed: ${it.message}") }
+            ).addOnFailureListener { listener.onStatus("Bluetooth advertising failed: ${it.message}") }
             client.startDiscovery(
                 SERVICE_ID, discovery,
                 DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
-            ).addOnFailureListener { listener.onStatus("Discovery failed: ${it.message}") }
-            listener.onStatus("Looking for players nearby...")
+            ).addOnFailureListener { listener.onStatus("Bluetooth discovery failed: ${it.message}") }
+            listener.onStatus("Scanning nearby via Bluetooth...")
         } catch (e: SecurityException) {
             running = false
-            listener.onStatus("Nearby/Bluetooth permission denied: ${e.message}")
+            listener.onStatus("Bluetooth/Nearby permission denied: ${e.message}")
         }
     }
 
@@ -79,22 +87,71 @@ class MatchNetwork(context: Context, private val listener: Listener) {
         names.clear()
     }
 
-    /** frame 0 = (a,b) are lat/lon degrees (outdoor); frame 1 = (a,b) are room-frame east/north metres (indoor). */
-    fun sendPose(frame: Int, a: Double, b2: Double, heading: Float, accuracyM: Float, health: Int) {
-        val b = ByteBuffer.allocate(27)
-        b.put(T_POSE).put(frame.toByte()).putDouble(a).putDouble(b2).putFloat(heading).putFloat(accuracyM).put(health.coerceIn(0, 100).toByte())
+    fun sendProfile(
+        toId: String?,
+        name: String,
+        colorIndex: Int,
+        signature: ByteArray?,
+        photoBytes: ByteArray?
+    ) {
+        val nameBytes = name.trim().take(12).toByteArray(StandardCharsets.UTF_8)
+        val sig = signature?.takeIf { it.size <= 64 } ?: ByteArray(0)
+        val photo = photoBytes?.takeIf { it.size <= 8192 } ?: ByteArray(0)
+        val total = 1 + 1 + 1 + nameBytes.size + 1 + sig.size + 2 + photo.size
+        val b = ByteBuffer.allocate(total)
+        b.put(T_PROFILE)
+        b.put(colorIndex.toByte())
+        b.put(nameBytes.size.toByte())
+        b.put(nameBytes)
+        b.put(sig.size.toByte())
+        if (sig.isNotEmpty()) b.put(sig)
+        b.putShort(photo.size.toShort())
+        if (photo.isNotEmpty()) b.put(photo)
+        val arr = b.array()
+        if (toId != null) {
+            client.sendPayload(toId, Payload.fromBytes(arr))
+        } else {
+            broadcast(arr)
+        }
+    }
+
+    fun sendMatchControl(action: Int, countdownMs: Int = 3000) {
+        val b = ByteBuffer.allocate(6)
+        b.put(T_CTRL).put(action.toByte()).putInt(countdownMs)
         broadcast(b.array())
     }
 
-    fun sendClaim(toId: String, claimId: Int, estDistM: Float, damage: Int) {
-        val b = ByteBuffer.allocate(10)
-        b.put(T_CLAIM).putInt(claimId).putFloat(estDistM).put(damage.toByte())
+    /** frame 0 = lat/lon (outdoor); frame 1 = room-frame east/north metres (indoor). */
+    fun sendPose(frame: Int, a: Double, b2: Double, heading: Float, accuracyM: Float, health: Int) {
+        val b = ByteBuffer.allocate(27)
+        b.put(T_POSE)
+            .put(frame.toByte())
+            .putDouble(a)
+            .putDouble(b2)
+            .putFloat(heading)
+            .putFloat(accuracyM)
+            .put(health.coerceIn(0, 100).toByte())
+        broadcast(b.array())
+    }
+
+    fun sendClaim(toId: String, claimId: Int, estDistM: Float, damage: Int, hitKind: Int, sigScore: Float) {
+        val b = ByteBuffer.allocate(15)
+        b.put(T_CLAIM)
+            .putInt(claimId)
+            .putFloat(estDistM)
+            .put(damage.toByte())
+            .put(hitKind.toByte())
+            .putFloat(sigScore)
         client.sendPayload(toId, Payload.fromBytes(b.array()))
     }
 
-    fun sendConfirm(toId: String, claimId: Int, damage: Int, killed: Boolean) {
-        val b = ByteBuffer.allocate(7)
-        b.put(T_CONFIRM).putInt(claimId).put(damage.toByte()).put(if (killed) 1 else 0)
+    fun sendConfirm(toId: String, claimId: Int, damage: Int, killed: Boolean, reason: Int) {
+        val b = ByteBuffer.allocate(8)
+        b.put(T_CONFIRM)
+            .putInt(claimId)
+            .put(damage.toByte())
+            .put(if (killed) 1 else 0)
+            .put(reason.toByte())
         client.sendPayload(toId, Payload.fromBytes(b.array()))
     }
 
@@ -103,16 +160,16 @@ class MatchNetwork(context: Context, private val listener: Listener) {
         client.sendPayload(ArrayList(connected), Payload.fromBytes(bytes))
     }
 
-    // ---- discovery: both sides advertise AND discover; the lexicographically smaller name initiates ----
+    // ---- discovery: both sides advertise & discover; lexicographically smaller endpoint initiates ----
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
             if (connected.contains(id) || pendingConnections.contains(id)) return
-            if (localName < info.endpointName) {
+            if (localEndpointName < info.endpointName) {
                 pendingConnections.add(id)
-                client.requestConnection(localName, id, lifecycle)
+                client.requestConnection(localEndpointName, id, lifecycle)
                     .addOnFailureListener {
                         pendingConnections.remove(id)
-                        listener.onStatus("Connect failed: ${it.message}")
+                        listener.onStatus("Link failed: ${it.message}")
                     }
             }
         }
@@ -125,7 +182,7 @@ class MatchNetwork(context: Context, private val listener: Listener) {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
             names[id] = info.endpointName
             pendingConnections.add(id)
-            client.acceptConnection(id, payloads)          // open lobby: auto-accept
+            client.acceptConnection(id, payloads)
         }
         override fun onConnectionResult(id: String, result: ConnectionResolution) {
             pendingConnections.remove(id)
@@ -167,22 +224,63 @@ class MatchNetwork(context: Context, private val listener: Listener) {
                         val claimId = b.int
                         val estDist = b.float
                         val dmg = b.get().toInt()
+                        val kind = if (b.remaining() >= 1) b.get().toInt() else 0
+                        val sigScore = if (b.remaining() >= 4) b.float else 0f
                         if (!estDist.isInfinite() && (estDist.isNaN() || estDist >= 0f)) {
-                            listener.onClaim(id, claimId, estDist, dmg)
+                            listener.onClaim(id, claimId, estDist, dmg, kind, if (sigScore.isFinite()) sigScore else 0f)
                         }
                     }
-                    T_CONFIRM -> listener.onConfirm(id, b.int, b.get().toInt(), b.get().toInt() != 0)
+                    T_CONFIRM -> {
+                        val claimId = b.int
+                        val dmg = b.get().toInt()
+                        val killed = b.get().toInt() != 0
+                        val reason = if (b.remaining() >= 1) b.get().toInt() else 0
+                        listener.onConfirm(id, claimId, dmg, killed, reason)
+                    }
+                    T_PROFILE -> {
+                        val colorIdx = b.get().toInt() and 0xFF
+                        val nameLen = b.get().toInt() and 0xFF
+                        if (nameLen > 32 || b.remaining() < nameLen + 1) return
+                        val nameBuf = ByteArray(nameLen)
+                        b.get(nameBuf)
+                        val name = String(nameBuf, StandardCharsets.UTF_8).trim().ifEmpty { "Player" }
+                        val sigLen = b.get().toInt() and 0xFF
+                        if (sigLen > 64 || b.remaining() < sigLen + 2) return
+                        val sig = if (sigLen > 0) ByteArray(sigLen).also { b.get(it) } else null
+                        val photoLen = b.short.toInt() and 0xFFFF
+                        if (photoLen > 12000 || b.remaining() < photoLen) return
+                        val photo = if (photoLen > 0) ByteArray(photoLen).also { b.get(it) } else null
+                        listener.onProfile(id, name, colorIdx, sig, photo)
+                    }
+                    T_CTRL -> {
+                        val action = b.get().toInt()
+                        val cdMs = b.int.coerceIn(0, 10_000)
+                        listener.onMatchControl(id, action, cdMs)
+                    }
                 }
             } catch (_: java.nio.BufferUnderflowException) { /* malformed packet: ignore */ }
         }
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) = Unit
     }
 
-    private companion object {
-        const val SERVICE_ID = "com.example.lasertag.match"
-        val STRATEGY: Strategy = Strategy.P2P_CLUSTER
+    companion object {
+        private const val SERVICE_ID = "com.example.lightwar.match"
+        private val STRATEGY: Strategy = Strategy.P2P_CLUSTER
+
         const val T_POSE: Byte = 1
         const val T_CLAIM: Byte = 2
         const val T_CONFIRM: Byte = 3
+        const val T_PROFILE: Byte = 4
+        const val T_CTRL: Byte = 5
+
+        const val CTRL_START = 1
+        const val CTRL_REMATCH = 2
+        const val CTRL_ABORT = 3
+
+        const val REASON_OK = 0
+        const val REASON_NOT_IN_MATCH = 1
+        const val REASON_DEAD = 2
+        const val REASON_RATE_LIMIT = 3
+        const val REASON_OFF_ANGLE = 4
     }
 }

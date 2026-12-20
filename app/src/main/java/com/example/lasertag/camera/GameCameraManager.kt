@@ -2,6 +2,7 @@ package com.example.lasertag.camera
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
@@ -31,6 +32,7 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import com.example.lasertag.player.PlayerIdentity
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.atan
@@ -39,15 +41,13 @@ import kotlin.math.min
 
 /**
  * Quality tiers chosen once at startup from RAM class (and droppable to LOW on memory pressure).
- * (A "4 GB" phone reports ~3.7 GB totalMem, "6 GB" ~5.6, "8 GB" ~7.4.)
- *
- * Analysis uses 320x240 on LOW and MEDIUM to match LowLightHitDetector directly (no wasted 4x buffer copy).
+ * Analysis uses 320x240 on LOW and MEDIUM to match LowLightHitDetector directly (no wasted 4x copy).
  */
 enum class QualityTier(
     val previewSize: Size,
     val analysisSize: Size,
-    val minFrameIntervalMs: Long,   // CV analysis cadence
-    val bodyEveryNFrames: Int,      // run pose model every N analysed frames
+    val minFrameIntervalMs: Long,
+    val bodyEveryNFrames: Int,
     val maxParticles: Int
 ) {
     LOW(Size(960, 720), Size(320, 240), 66L, 3, 32),      // ~15 Hz, Helio G85 4 GB
@@ -69,26 +69,31 @@ enum class QualityTier(
 }
 
 /**
- * Owns CameraX. Preview and analysis are separate streams:
- *  - Preview: higher-res, goes straight to a SurfaceView (PreviewView PERFORMANCE mode), zero CPU copies.
- *  - Analysis: low-res YUV_420_888, STRATEGY_KEEP_ONLY_LATEST (stale frames are dropped, never queued),
- *    only the Y plane is copied (into one reused buffer) and the ImageProxy is closed immediately.
- *
- * The analyzer thread IS the CV thread: the listener runs there, so never touch UI from it.
+ * Owns CameraX. Separate Preview (SurfaceView, zero CPU copies) and Analysis (YUV_420_888, KEEP_ONLY_LATEST).
+ * Copies Y + compact U/V chroma planes into reused buffers so player appearance matching and one-shot
+ * avatar/opponent photo capture work seamlessly even in PreviewView PERFORMANCE mode.
  */
 class GameCameraManager(
     private val context: Context,
     tier: QualityTier = QualityTier.detect(context)
 ) {
-    /** [luma] is reused every frame: consume it synchronously, do not keep a reference. */
-    fun interface LumaFrameListener {
-        fun onLumaFrame(
-            luma: ByteArray, width: Int, height: Int, rotationDegrees: Int,
-            lowLight: Boolean, avgLuma: Int, timestampNs: Long
+    /** Reused buffers: consume synchronously inside callback, do not keep references. */
+    fun interface YuvFrameListener {
+        fun onYuvFrame(
+            y: ByteArray, u: ByteArray, v: ByteArray,
+            width: Int, height: Int, uvW: Int, uvH: Int,
+            rotationDegrees: Int, lowLight: Boolean, avgLuma: Int, timestampNs: Long
         )
     }
 
+    /** Result of a one-shot photo + color signature capture (delivered on main thread). */
+    fun interface SnapshotCallback {
+        fun onSnapshot(avatar: Bitmap?, jpegBytes: ByteArray?, signature: ByteArray?)
+    }
+
     @Volatile var tier: QualityTier = tier
+        private set
+    @Volatile var useFrontCamera = false
         private set
 
     var onTorchChanged: ((Boolean) -> Unit)? = null
@@ -107,15 +112,32 @@ class GameCameraManager(
 
     private var camera: Camera? = null
     private var provider: ProcessCameraProvider? = null
-    private var listener: LumaFrameListener? = null
+    private var ownerRef: LifecycleOwner? = null
+    private var previewViewRef: PreviewView? = null
+    private var yuvListener: YuvFrameListener? = null
+    private var onBoundRef: ((Boolean) -> Unit)? = null
     @Volatile private var released = false
 
     // --- analysis state (analyzer thread only unless @Volatile) ---
     private var lumaBuf = ByteArray(0)
+    private var uBuf = ByteArray(0)
+    private var vBuf = ByteArray(0)
+    private val snapSigScratch = IntArray(PlayerIdentity.SIG_SIZE)
     private var lastProcessedNs = 0L
     private var modeSinceMs = 0L
     private var lastHeadroomCheckMs = 0L
     @Volatile private var thermalHeadroom = 0f
+
+    // --- pending one-shot photo + signature capture ---
+    private class PendingSnap(
+        val mirrorX: Boolean,
+        val sigBoxX0: Float,
+        val sigBoxY0: Float,
+        val sigBoxX1: Float,
+        val sigBoxY1: Float,
+        val callback: SnapshotCallback
+    )
+    @Volatile private var pendingSnap: PendingSnap? = null
 
     @Volatile var lowLight = false
         private set
@@ -130,7 +152,7 @@ class GameCameraManager(
         onThermalChange?.invoke(status)
     }
 
-    // --- torch (separate user toggle vs brief pulse so pulsing never turns off a user-enabled torch) ---
+    // --- torch (separate user toggle vs pulse so pulsing never turns off a user-enabled torch) ---
     @Volatile private var userTorchOn = false
     @Volatile private var pulsing = false
     @Volatile private var pulseCooldownUntilMs = 0L
@@ -141,34 +163,74 @@ class GameCameraManager(
     }
 
     val isTorchOn: Boolean get() = userTorchOn || pulsing
-
-    /** True while a muzzle-flash pulse is active or right after it ends (suppresses flash spikes in CV). */
     val isPulseCoolingDown: Boolean
         get() = pulsing || SystemClock.elapsedRealtime() < pulseCooldownUntilMs
 
-    /** Field of view of the UPRIGHT (portrait) image: vertical = sensor long side. Approximate (assumes no crop). */
     @Volatile var verticalFovDeg = 64f
         private set
     @Volatile var horizontalFovDeg = 50f
         private set
 
-    @OptIn(ExperimentalCamera2Interop::class)
     fun start(
         owner: LifecycleOwner,
         previewView: PreviewView,
-        frameListener: LumaFrameListener,
+        frameListener: YuvFrameListener,
+        frontCamera: Boolean = false,
         onBound: (hasTorch: Boolean) -> Unit = {}
     ) {
         released = false
-        listener = frameListener
+        ownerRef = owner
+        previewViewRef = previewView
+        yuvListener = frameListener
+        onBoundRef = onBound
+        useFrontCamera = frontCamera
         previewView.implementationMode = PreviewView.ImplementationMode.PERFORMANCE // SurfaceView
 
+        val mainExec = ContextCompat.getMainExecutor(context)
+        if (!thermalRegistered && powerManager != null) {
+            powerManager.addThermalStatusListener(mainExec, thermalListener)
+            thermalRegistered = true
+        }
+        bindCurrentCamera()
+    }
+
+    /** Switch between back camera (combat / scan opponent) and front camera (selfie avatar). */
+    fun setFrontCamera(front: Boolean) {
+        if (useFrontCamera == front) return
+        if (front) setTorch(false)
+        useFrontCamera = front
+        lastProcessedNs = 0L
+        bindCurrentCamera()
+    }
+
+    fun flipCamera() = setFrontCamera(!useFrontCamera)
+
+    /**
+     * Captures the very next analyzed YUV frame as a square avatar photo + 48-byte clothing color signature.
+     * [sigBoxX0..sigBoxY1] defines the upright normalized region for signature sampling (e.g. torso/center).
+     */
+    fun captureSnapshot(
+        mirrorX: Boolean = useFrontCamera,
+        sigBoxX0: Float = 0.30f,
+        sigBoxY0: Float = 0.25f,
+        sigBoxX1: Float = 0.70f,
+        sigBoxY1: Float = 0.80f,
+        callback: SnapshotCallback
+    ) {
+        pendingSnap = PendingSnap(mirrorX, sigBoxX0, sigBoxY0, sigBoxX1, sigBoxY1, callback)
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindCurrentCamera() {
+        val owner = ownerRef ?: return
+        val previewView = previewViewRef ?: return
         val mainExec = ContextCompat.getMainExecutor(context)
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             if (released || owner.lifecycle.currentState == Lifecycle.State.DESTROYED) return@addListener
             try {
                 val p = future.get().also { provider = it }
+                val selectorLens = if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
 
                 val preview = Preview.Builder()
                     .setResolutionSelector(selector(tier.previewSize))
@@ -180,7 +242,6 @@ class GameCameraManager(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
 
-                // Let AE drop to 15 fps in the dark (longer exposure = more signal) instead of pinning 30.
                 Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(15, 30)
                 )
@@ -190,18 +251,16 @@ class GameCameraManager(
                 }
 
                 p.unbindAll()
-                val cam = p.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                val cam = p.bindToLifecycle(owner, selectorLens, preview, analysis)
                 camera = cam
                 readFov(cam)
 
-                // Observe actual hardware torch state for UI button sync
                 cam.cameraInfo.torchState.observe(owner) { state ->
                     val on = state == TorchState.ON
                     if (!pulsing) userTorchOn = on
                     onTorchChanged?.invoke(on)
                 }
 
-                // Handle API 36 privacy toggle / external revocation cleanly
                 cam.cameraInfo.cameraState.observe(owner) { state ->
                     val err = state.error ?: return@observe
                     val msg = when (err.code) {
@@ -213,19 +272,13 @@ class GameCameraManager(
                     onCameraError?.invoke(msg)
                 }
 
-                onBound(cam.cameraInfo.hasFlashUnit())
+                onBoundRef?.invoke(cam.cameraInfo.hasFlashUnit() && !useFrontCamera)
             } catch (e: Exception) {
                 onCameraError?.invoke("Failed to start camera: ${e.message ?: "unknown error"}")
             }
         }, mainExec)
-
-        if (!thermalRegistered && powerManager != null) {
-            powerManager.addThermalStatusListener(mainExec, thermalListener) // API 29
-            thermalRegistered = true
-        }
     }
 
-    /** Runtime downgrade (e.g. from Activity.onTrimMemory on 4 GB devices). */
     fun dropToLowQuality() {
         tier = QualityTier.LOW
     }
@@ -264,6 +317,11 @@ class GameCameraManager(
     // ------------------------------------------------------------------ torch
 
     fun setTorch(on: Boolean) {
+        if (useFrontCamera) {
+            userTorchOn = false
+            pulsing = false
+            return
+        }
         userTorchOn = on
         pulsing = false
         mainHandler.removeCallbacks(torchOffRunnable)
@@ -282,18 +340,12 @@ class GameCameraManager(
 
     private fun applyTorch(on: Boolean) {
         val cam = camera ?: return
-        if (!cam.cameraInfo.hasFlashUnit()) return
+        if (useFrontCamera || !cam.cameraInfo.hasFlashUnit()) return
         cam.cameraControl.enableTorch(on)
     }
 
-    /**
-     * Muzzle-flash / target-illumination pulse for dark indoor play.
-     *  - Skips if user already turned continuous torch ON.
-     *  - Rate-limited and disabled under thermal stress (LED is a top heat source on G85).
-     *  - Restores previous torch state cleanly when done.
-     */
     fun pulseTorch(durationMs: Long = 70L) {
-        if (userTorchOn) return
+        if (useFrontCamera || userTorchOn) return
         if (thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) return
         if (thermalHeadroom >= 0.92f) return
         val now = SystemClock.elapsedRealtime()
@@ -312,70 +364,105 @@ class GameCameraManager(
     private fun analyze(image: ImageProxy) {
         var closed = false
         try {
+            val snap = pendingSnap
             val ts = image.imageInfo.timestamp
             val minGapNs = (tier.minFrameIntervalMs * thermalMultiplier()).toLong() * 1_000_000L
-            if (lastProcessedNs != 0L && ts >= lastProcessedNs && ts - lastProcessedNs < minGapNs) return
+            if (snap == null && lastProcessedNs != 0L && ts >= lastProcessedNs && ts - lastProcessedNs < minGapNs) return
             lastProcessedNs = ts
 
             val rot = image.imageInfo.rotationDegrees
             val w = image.width
             val h = image.height
-            val need = w * h
-            if (lumaBuf.size != need) lumaBuf = ByteArray(need)   // once per session
+            val needY = w * h
+            if (lumaBuf.size != needY) lumaBuf = ByteArray(needY)
 
-            val plane = image.planes[0]                           // Y plane
-            val buf = plane.buffer
-            val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride
-            if (pixelStride == 1 && rowStride == w) {
-                buf.position(0)
-                buf.get(lumaBuf, 0, need)
-            } else if (pixelStride == 1) {
+            // Copy Y plane
+            val yPlane = image.planes[0]
+            val yb = yPlane.buffer
+            val yRow = yPlane.rowStride
+            val yPix = yPlane.pixelStride
+            if (yPix == 1 && yRow == w) {
+                yb.position(0); yb.get(lumaBuf, 0, needY)
+            } else if (yPix == 1) {
                 for (row in 0 until h) {
-                    buf.position(row * rowStride)
-                    buf.get(lumaBuf, row * w, w)
+                    yb.position(row * yRow); yb.get(lumaBuf, row * w, w)
                 }
             } else {
-                // Rare OEM fallback when Y pixelStride != 1
                 var dst = 0
                 for (row in 0 until h) {
-                    val base = row * rowStride
-                    for (col in 0 until w) {
-                        lumaBuf[dst++] = buf.get(base + col * pixelStride)
-                    }
+                    val base = row * yRow
+                    for (col in 0 until w) lumaBuf[dst++] = yb.get(base + col * yPix)
                 }
             }
+
+            // Copy U and V chroma planes (usually half res: 160x120 = 19 KB each)
+            val uvW = w / 2
+            val uvH = h / 2
+            val needUv = uvW * uvH
+            if (uBuf.size != needUv) { uBuf = ByteArray(needUv); vBuf = ByteArray(needUv) }
+            copyChromaPlane(image.planes[1], uvW, uvH, uBuf)
+            copyChromaPlane(image.planes[2], uvW, uvH, vBuf)
+
             image.close()
-            closed = true      // hand the buffer back to the camera HAL ASAP
+            closed = true
+
+            // Handle one-shot photo + color signature capture if requested
+            if (snap != null) {
+                pendingSnap = null
+                val captured = PlayerIdentity.captureAvatarFromYuv(
+                    lumaBuf, uBuf, vBuf, w, h, uvW, uvH, rot, snap.mirrorX
+                )
+                val sig = ByteArray(PlayerIdentity.SIG_SIZE)
+                PlayerIdentity.extractSignature(
+                    lumaBuf, uBuf, vBuf, w, h, uvW, uvH, rot,
+                    snap.sigBoxX0, snap.sigBoxY0, snap.sigBoxX1, snap.sigBoxY1,
+                    stepPx = 3, smoothUv = true, outSig = sig, scratchCounts = snapSigScratch
+                )
+                mainHandler.post {
+                    snap.callback.onSnapshot(captured?.first, captured?.second, sig)
+                }
+            }
 
             maybeSampleThermalHeadroom()
             val avg = sampleAverage(lumaBuf, w, h)
             updateMode(avg)
-            listener?.onLumaFrame(lumaBuf, w, h, rot, lowLight, avg, ts)
+            yuvListener?.onYuvFrame(lumaBuf, uBuf, vBuf, w, h, uvW, uvH, rot, lowLight, avg, ts)
         } finally {
             if (!closed) image.close()
         }
     }
 
-    /** Samples every 8th pixel in both axes (~1.2k samples at 320x240, ~4.8k at 640x480). */
+    private fun copyChromaPlane(plane: ImageProxy.PlaneProxy, outW: Int, outH: Int, dst: ByteArray) {
+        val buf = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val bufCap = buf.capacity()
+        if (pixelStride == 1 && rowStride == outW && bufCap >= outW * outH) {
+            buf.position(0)
+            buf.get(dst, 0, outW * outH)
+            return
+        }
+        var o = 0
+        for (row in 0 until outH) {
+            val base = row * rowStride
+            for (col in 0 until outW) {
+                val idx = base + col * pixelStride
+                dst[o++] = if (idx < bufCap) buf.get(idx) else 128.toByte()
+            }
+        }
+    }
+
     private fun sampleAverage(y: ByteArray, w: Int, h: Int): Int {
-        var sum = 0L
-        var n = 0
-        var yy = 0
+        var sum = 0L; var n = 0; var yy = 0
         while (yy < h) {
             val base = yy * w
             var xx = 0
-            while (xx < w) {
-                sum += y[base + xx].toInt() and 0xFF
-                n++
-                xx += 8
-            }
+            while (xx < w) { sum += y[base + xx].toInt() and 0xFF; n++; xx += 8 }
             yy += 8
         }
         return if (n == 0) 128 else (sum / n).toInt()
     }
 
-    /** Poll API 30+ thermal headroom at most once every 5s to throttle smoothly before throttling hits. */
     private fun maybeSampleThermalHeadroom() {
         if (Build.VERSION.SDK_INT < 30 || powerManager == null) return
         val now = SystemClock.elapsedRealtime()
@@ -384,10 +471,9 @@ class GameCameraManager(
         try {
             val hr = powerManager.getThermalHeadroom(10)
             if (!hr.isNaN()) thermalHeadroom = hr
-        } catch (_: Exception) { /* vendor HAL quirk: rely on thermalStatus */ }
+        } catch (_: Exception) { }
     }
 
-    /** Hysteresis + dwell time so the pipeline doesn't flap between modes (torch pulses, passing lights). */
     private fun updateMode(avg: Int) {
         avgLuma = avg
         val now = SystemClock.elapsedRealtime()
@@ -404,7 +490,6 @@ class GameCameraManager(
             val es = cam.cameraInfo.exposureState
             val range = es.exposureCompensationRange
             if (range.upper > 0) {
-                // Cap boost to ~+2 EV so MediaTek ISPs brighten dark rooms without clipping walls to white
                 val step = es.exposureCompensationStep.toFloat()
                 val targetBoost = if (step > 0f) min(range.upper, max(1, (2.0f / step).toInt())) else range.upper
                 cam.cameraControl.setExposureCompensationIndex(if (dark) targetBoost else 0)
@@ -427,8 +512,8 @@ class GameCameraManager(
         .build()
 
     private companion object {
-        const val LOW_ENTER = 48          // avg Y (0..255) below which we enter indoor dark mode
-        const val LOW_EXIT = 68           // must rise above this to exit it (hysteresis)
+        const val LOW_ENTER = 48
+        const val LOW_EXIT = 68
         const val MODE_DWELL_MS = 600L
         const val MIN_PULSE_GAP_MS = 350L
         const val PULSE_CV_SUPPRESS_TAIL_MS = 180L
