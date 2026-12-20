@@ -437,7 +437,7 @@ class MatchActivity : ComponentActivity(), MatchNetwork.Listener {
         // ---- Lobby / Bluetooth + Photo Linking panel ----
         lobbyPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg(0xD90A101D.toInt(), 0x8824334B, 22f, 1.5f)
+            background = pillBg(0xD90A101D.toInt(), 0x8824334B.toInt(), 22f, 1.5f)
             val p = (12 * dp).toInt()
             setPadding(p, p, p, p)
         }
